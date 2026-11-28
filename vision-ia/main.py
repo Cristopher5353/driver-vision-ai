@@ -12,6 +12,9 @@ from database import init_db
 from api_client import send_drowsiness_event, start_sync_worker
 from datetime import datetime, timezone
 
+# Fuente de video con reconexión (spec 001)
+from video_source import VideoSource
+
 # --- CONFIGURACIÓN DE AUDIO (WINDOWS) ---
 try:
     import winsound
@@ -52,22 +55,51 @@ def calculate_ear(landmarks, eye_indices, w, h):
 
 # --- CONFIGURACIÓN DEL SISTEMA ---
 EAR_THRESHOLD = 0.21
-TIME_THRESHOLD = 1.5
+TIME_THRESHOLD = 1
 VEHICLE_ID = "BUS-104"
 DRIVER_ID = "DRIVER-882"
+
+# --- FUENTE DE VIDEO (spec 001) ---
+VIDEO_SOURCE = "http://192.168.1.101:81/stream"                # int → webcam; str → URL, p. ej. "http://192.168.1.71:81/stream"
+FLIP_FRAME = True               # espejar la imagen horizontalmente
+STALE_FRAME_SECONDS = 2.0       # segundos sin fotogramas nuevos → "SIN SEÑAL"
+RECONNECT_MAX_SECONDS = 10      # tope de espera entre reintentos
 
 COUNTER_START_TIME = None
 ALERT_TRIGGERED = False
 
-cap = cv2.VideoCapture(0)
+WINDOW_NAME = f"Monitoring Unit - {VEHICLE_ID}"
+
+source = VideoSource(VIDEO_SOURCE, RECONNECT_MAX_SECONDS)
+source.start()
+
+last_frame_id = 0
+last_shown = None
 
 try:
-    while cap.isOpened():
-        success, frame = cap.read()
-        if not success:
-            break
+    while True:
+        raw_frame, frame_id, frame_ts = source.read()
 
-        frame = cv2.flip(frame, 1)
+        # --- SIN SEÑAL: fuente caída o sin fotogramas nuevos ---
+        if raw_frame is None or time.monotonic() - frame_ts > STALE_FRAME_SECONDS:
+            COUNTER_START_TIME = None
+            ALERT_TRIGGERED = False
+            canvas = last_shown.copy() if last_shown is not None else np.zeros((480, 640, 3), dtype=np.uint8)
+            cv2.putText(canvas, "SIN SENAL", (30, 50),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+            cv2.imshow(WINDOW_NAME, canvas)
+            if cv2.waitKey(30) & 0xFF == ord('q'):
+                break
+            continue
+
+        # --- MISMO FOTOGRAMA: no recalcular el EAR ---
+        if frame_id == last_frame_id:
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+            continue
+        last_frame_id = frame_id
+
+        frame = cv2.flip(raw_frame, 1) if FLIP_FRAME else raw_frame.copy()
         h, w, _ = frame.shape
         
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -112,11 +144,12 @@ try:
             COUNTER_START_TIME = None
             ALERT_TRIGGERED = False
 
-        cv2.imshow(f"Monitoring Unit - {VEHICLE_ID}", frame)
+        last_shown = frame
+        cv2.imshow(WINDOW_NAME, frame)
 
         if cv2.waitKey(1) & 0xFF == ord('q'):
             break
 
 finally:
-    cap.release()
+    source.stop()
     cv2.destroyAllWindows()
